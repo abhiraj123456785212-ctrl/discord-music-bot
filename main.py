@@ -349,7 +349,6 @@ sc_opts = ytdl_opts.copy()
 
 if COOKIES_FILE and os.path.exists(COOKIES_FILE):
     ytdl_opts["cookiefile"] = COOKIES_FILE
-    sc_opts["cookiefile"] = COOKIES_FILE
     print(f"🍪 Cookies loaded: {os.path.basename(COOKIES_FILE)}")
 
 
@@ -560,7 +559,7 @@ async def send_temp(
         if interaction.response.is_done():
             message = await interaction.followup.send(
                 content=content,
-                embed=embed,
+                **({"embed": embed} if embed is not None else {}),
                 **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
                 wait=True,
@@ -568,7 +567,7 @@ async def send_temp(
         else:
             response = await interaction.response.send_message(
                 content=content,
-                embed=embed,
+                **({"embed": embed} if embed is not None else {}),
                 **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
             )
@@ -583,7 +582,7 @@ async def send_temp(
         try:
             message = await interaction.followup.send(
                 content=content,
-                embed=embed,
+                **({"embed": embed} if embed is not None else {}),
                 **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
                 wait=True,
@@ -715,7 +714,7 @@ def looks_like_playlist(query: str) -> bool:
 async def extract_song_info(query: str) -> list[dict] | dict:
     def sync_extract(url_or_search):
         try:
-            opts = ytdl_opts.copy() if is_youtube_url(url_or_search) else sc_opts.copy()
+            opts = ytdl_opts.copy() if is_youtube_url(url_or_search) or url_or_search.startswith("ytsearch") else sc_opts.copy()
             opts["noplaylist"] = True
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url_or_search, download=False)
@@ -1682,6 +1681,87 @@ async def send_player_message(gid: int, song: dict) -> bool:
         return False
 
 
+class PipeAudioSource(discord.AudioSource):
+    """Stream media through yt-dlp stdout and FFmpeg PCM; no saved audio file."""
+    def __init__(self, page_url, start_at=0, audio_filter=""):
+        self.first_frame = b""
+        self.closed = False
+        self.downloader = None
+        self.decoder = None
+        cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config",
+               "--no-playlist", "--no-progress", "--quiet", "--no-cache-dir",
+               "--socket-timeout", "20", "--retries", "2",
+               "-f", "bestaudio/best", "-o", "-"]
+        if is_youtube_url(page_url):
+            if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
+                cmd += ["--cookies", COOKIES_FILE]
+            cmd += ["--js-runtimes", "deno:" + (shutil.which("deno") or "deno")]
+        cmd += ["--", page_url]
+        try:
+            self.downloader = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ff = [FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-nostdin",
+                  "-i", "pipe:0"]
+            if start_at > 0:
+                ff += ["-ss", str(int(start_at))]
+            ff += ["-vn", "-sn", "-dn"]
+            if audio_filter:
+                ff += ["-af", audio_filter]
+            ff += ["-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]
+            self.decoder = subprocess.Popen(ff, stdin=self.downloader.stdout,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.downloader.stdout.close()
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _read_frame(self):
+        data = self.decoder.stdout.read(3840)
+        if len(data) == 3840:
+            return data
+        if self.closed:
+            return b""
+        # A non-zero exit must not be mistaken for a finished track.
+        try:
+            rc = self.decoder.wait(timeout=2)
+            dc = self.downloader.poll()
+            if dc is None:
+                dc = self.downloader.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Audio pipeline ended unexpectedly")
+        if rc or dc:
+            raise RuntimeError(f"Audio pipeline failed (yt-dlp={dc}, FFmpeg={rc})")
+        return data.ljust(3840, b"\0") if data else b""
+
+    def prime(self):
+        self.first_frame = self._read_frame()
+        return bool(self.first_frame)
+
+    def read(self):
+        if self.first_frame:
+            frame, self.first_frame = self.first_frame, b""
+            return frame
+        return self._read_frame()
+
+    def is_opus(self):
+        return False
+
+    def cleanup(self):
+        if self.closed:
+            return
+        self.closed = True
+        for proc in (self.decoder, self.downloader):
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+
 async def play_ready_song_from_guild(
     gid: int,
     song: dict,
@@ -1696,30 +1776,30 @@ async def play_ready_song_from_guild(
         old_task.cancel()
 
     print(f"🔄 Preparing audio: {song.get('title', 'Unknown')}")
-    stream_url = await resolve_stream_url(song)
-    if not stream_url:
-        print("❌ Could not get audio stream URL")
+    page_url = song.get("webpage_url")
+    if not page_url or not page_url.startswith(("https://", "http://")):
+        print("❌ Original media page unavailable")
         return False
 
     title = song.get("title", "Unknown")[:100]
-    filter_key = get_active_filter_key(gid)
-    filter_str = FILTERS.get(filter_key, "")
-
-    ffmpeg_opts = ffmpeg_opts_base.copy()
-    before_options = ffmpeg_opts["before_options"]
-    if start_at and start_at > 0:
-        before_options += f" -ss {int(start_at)}"
-    ffmpeg_opts["before_options"] = before_options
-
-    options = "-vn"
-    if filter_str:
-        options += f' -af "{filter_str}"'
-    ffmpeg_opts["options"] = options
-
+    filter_str = FILTERS.get(get_active_filter_key(gid), "")
+    ffmpeg_source = None
     try:
-        ffmpeg_source = discord.FFmpegPCMAudio(stream_url, **ffmpeg_opts)
+        ffmpeg_source = PipeAudioSource(page_url, start_at, filter_str)
+        # Do not show Now Playing until actual decoded PCM is available.
+        ready = await asyncio.wait_for(asyncio.to_thread(ffmpeg_source.prime), timeout=90)
+        if not ready:
+            raise RuntimeError("No audio frames received")
+        if not vc.is_connected() or gid in stop_flags:
+            raise RuntimeError("Voice connection closed during preparation")
+    except asyncio.CancelledError:
+        if ffmpeg_source:
+            await asyncio.to_thread(ffmpeg_source.cleanup)
+        raise
     except Exception as e:
-        print(f"❌ FFmpeg creation error: {type(e).__name__}: {e}")
+        if ffmpeg_source:
+            await asyncio.to_thread(ffmpeg_source.cleanup)
+        print(f"❌ Audio preparation failed: {type(e).__name__}: {e}")
         return False
 
     volume_transformer = PCMVolumeTransformer(
@@ -1729,19 +1809,6 @@ async def play_ready_song_from_guild(
     volume_transformers[gid] = volume_transformer
     current_songs[gid] = song
     playback_positions[gid] = max(0, int(start_at))
-
-    # Player UI ensure karo.
-    message = player_messages.get(gid)
-    ui_ok = False
-    if message is not None:
-        ui_ok = await update_player_ui(gid, elapsed=start_at, paused=False)
-    if not ui_ok:
-        ui_ok = await send_player_message(gid, song)
-
-    if not ui_ok:
-        # UI fail hone par bhi music chalta rahe. Buttons na hon to
-        # user slash commands se control kar sakta hai.
-        print("⚠️ Player UI unavailable; continuing audio without buttons.")
 
     # Har naye player ka apna generation number. Purane player ka
     # late after-callback is generation ko match nahi karega, isliye
@@ -1771,7 +1838,7 @@ async def play_ready_song_from_guild(
 
             if bot_instance and bot_instance.loop and not bot_instance.is_closed():
                 asyncio.run_coroutine_threadsafe(
-                    play_next_safe(gid, skipped=skipped),
+                    play_next_safe(gid, skipped=skipped or bool(error)),
                     bot_instance.loop,
                 )
         except Exception as e:
@@ -1807,6 +1874,19 @@ async def play_ready_song_from_guild(
         volume_transformers.pop(gid, None)
         await delete_player_message(gid)
         return False
+
+    # Player UI ensure karo.
+    message = player_messages.get(gid)
+    ui_ok = False
+    if message is not None:
+        ui_ok = await update_player_ui(gid, elapsed=start_at, paused=False)
+    if not ui_ok:
+        ui_ok = await send_player_message(gid, song)
+
+    if not ui_ok:
+        # UI fail hone par bhi music chalta rahe. Buttons na hon to
+        # user slash commands se control kar sakta hai.
+        print("⚠️ Player UI unavailable; continuing audio without buttons.")
 
     print(f"▶️ Playing: {title}")
     progress_tasks[gid] = asyncio.create_task(
@@ -2272,7 +2352,7 @@ bot_instance = bot
 
 @bot.event
 async def on_ready():
-    print(f"🚀 PREMIUM MUSIC BOT v3.0 | {bot.user} | Ready!")
+    print(f"🚀 PREMIUM MUSIC BOT v3.2 | {bot.user} | Ready!")
     print(f"📱 Guilds: {len(bot.guilds)} | FFmpeg: {FFMPEG_PATH}")
     print(f"🗄️ Database: {DB_PATH}")
 
@@ -2753,7 +2833,7 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     print("=" * 56)
-    print("🎧  PREMIUM MUSIC BOT  v3.0")
+    print("🎧  PREMIUM MUSIC BOT  v3.2 | PIPE STREAMING")
     print("=" * 56)
     print("💡 VPS: sudo apt install ffmpeg python3-pip")
     print("💡 pip install -U -r requirements.txt")
