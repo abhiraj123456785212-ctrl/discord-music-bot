@@ -336,14 +336,13 @@ FFMPEG_PATH = find_ffmpeg()
 ytdl_opts = {
     "format": "bestaudio/best",
     "quiet": True,
-    "no_warnings": True,
+    "no_warnings": False,
     "noplaylist": True,
     "skip_download": True,
-    "nocheckcertificate": True,
     "extractor_retries": 3,
     "retries": 3,
     "fragment_retries": 3,
-    "source_address": "0.0.0.0",
+    "js_runtimes": {"deno": {"path": shutil.which("deno") or "deno"}},
 }
 
 sc_opts = ytdl_opts.copy()
@@ -562,7 +561,7 @@ async def send_temp(
             message = await interaction.followup.send(
                 content=content,
                 embed=embed,
-                view=view,
+                **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
                 wait=True,
             )
@@ -570,7 +569,7 @@ async def send_temp(
             response = await interaction.response.send_message(
                 content=content,
                 embed=embed,
-                view=view,
+                **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
             )
             message = getattr(response, "resource", None)
@@ -585,7 +584,7 @@ async def send_temp(
             message = await interaction.followup.send(
                 content=content,
                 embed=embed,
-                view=view,
+                **({'view': view} if view is not None else {}),
                 ephemeral=ephemeral,
                 wait=True,
             )
