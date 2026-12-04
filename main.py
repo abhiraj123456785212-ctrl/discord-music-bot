@@ -6,8 +6,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
-import shlex
 
 import discord
 import yt_dlp
@@ -40,6 +38,9 @@ try:
 except (TypeError, ValueError):
     BOT_OWNER_ID = 0
 
+COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip()
+if COOKIES_FILE and not os.path.isabs(COOKIES_FILE):
+    COOKIES_FILE = os.path.join(BASE_DIR, COOKIES_FILE)
 
 
 # =======================
@@ -338,13 +339,19 @@ ytdl_opts = {
     "no_warnings": True,
     "noplaylist": True,
     "skip_download": True,
-    "cachedir": False,
+    "nocheckcertificate": True,
     "extractor_retries": 3,
     "retries": 3,
     "fragment_retries": 3,
     "source_address": "0.0.0.0",
 }
 
+sc_opts = ytdl_opts.copy()
+
+if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+    ytdl_opts["cookiefile"] = COOKIES_FILE
+    sc_opts["cookiefile"] = COOKIES_FILE
+    print(f"🍪 Cookies loaded: {os.path.basename(COOKIES_FILE)}")
 
 
 # =======================
@@ -397,16 +404,11 @@ LOOP_NAMES = {
 # =======================
 
 def is_youtube_url(url: str) -> bool:
-    try:
-        parsed = urlsplit(url or "")
-        host = (parsed.hostname or "").lower()
-        return parsed.scheme in ("http", "https") and any(
-            host == domain or host.endswith("." + domain)
-            for domain in ("youtube.com", "youtu.be", "youtube-nocookie.com")
-        )
-    except ValueError:
-        return False
-
+    url_lower = (url or "").lower()
+    return any(
+        x in url_lower
+        for x in ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+    )
 
 
 def format_time(seconds) -> str:
@@ -706,18 +708,15 @@ def looks_like_playlist(query: str) -> bool:
     lower = (query or "").lower()
     return (
         "list=" in lower
+        or "/sets/" in lower
         or "/playlist" in lower
     )
 
 
 async def extract_song_info(query: str) -> list[dict] | dict:
-    query = query.strip()
-    if query.startswith(("http://", "https://")) and not is_youtube_url(query):
-        return {}
-
     def sync_extract(url_or_search):
         try:
-            opts = ytdl_opts.copy()
+            opts = ytdl_opts.copy() if is_youtube_url(url_or_search) else sc_opts.copy()
             opts["noplaylist"] = True
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url_or_search, download=False)
@@ -727,9 +726,9 @@ async def extract_song_info(query: str) -> list[dict] | dict:
 
     try:
         # ---------- Playlist / Mix ----------
-        if is_youtube_url(query) and looks_like_playlist(query):
+        if looks_like_playlist(query):
             def sync_playlist_extract():
-                opts = ytdl_opts.copy()
+                opts = ytdl_opts.copy() if is_youtube_url(query) else sc_opts.copy()
                 opts.update({
                     "noplaylist": False,
                     "playlistend": 50,
@@ -790,7 +789,7 @@ async def extract_song_info(query: str) -> list[dict] | dict:
                         )[:100],
                         "duration": safe_int(entry.get("duration")),
                         "thumbnail": get_thumbnail(entry),
-                        "is_live": bool(entry.get("is_live") or entry.get("live_status") == "is_live"),
+                        "is_live": bool(entry.get("is_live")),
                         "playlist_title": str(playlist_title)[:100],
                     })
 
@@ -802,6 +801,32 @@ async def extract_song_info(query: str) -> list[dict] | dict:
                     return songs
 
                 print("⚠️ Playlist extractor returned no playable entries.")
+
+        # ---------- SoundCloud fallback ----------
+        if not is_youtube_url(query):
+            try:
+                sc_info = await asyncio.to_thread(
+                    sync_extract,
+                    f"scsearch1:{query}",
+                )
+                if isinstance(sc_info, dict) and sc_info.get("entries"):
+                    entry = sc_info["entries"][0]
+                    webpage_url = (
+                        entry.get("webpage_url")
+                        or entry.get("original_url")
+                        or query
+                    )
+                    return {
+                        "stream_url": entry.get("url"),
+                        "stream_fetched_at": time.time() if entry.get("url") else 0,
+                        "webpage_url": webpage_url,
+                        "title": entry.get("title", "SoundCloud Track")[:100],
+                        "duration": safe_int(entry.get("duration")),
+                        "thumbnail": get_thumbnail(entry),
+                        "is_live": entry.get("duration") is None,
+                    }
+            except Exception as e:
+                print(f"⚠️ SoundCloud search failed: {e}")
 
         # ---------- YouTube search / URL ----------
         search_query = query if is_youtube_url(query) else f"ytsearch1:{query}"
@@ -833,8 +858,10 @@ async def extract_song_info(query: str) -> list[dict] | dict:
                     "title": raw_info.get("title", "Unknown")[:100],
                     "duration": safe_int(raw_info.get("duration")),
                     "thumbnail": get_thumbnail(raw_info),
-                    "is_live": bool(raw_info.get("is_live") or raw_info.get("live_status") == "is_live"),
-                    "http_headers": raw_info.get("http_headers") or {},
+                    "is_live": (
+                        raw_info.get("duration") is None
+                        or bool(raw_info.get("is_live"))
+                    ),
                 }
 
         return {}
@@ -859,7 +886,7 @@ async def refresh_stream_url(song: dict, force: bool = False) -> str | None:
 
     def refresh_sync():
         try:
-            opts = ytdl_opts.copy()
+            opts = ytdl_opts.copy() if is_youtube_url(webpage_url) else sc_opts.copy()
             opts["noplaylist"] = True
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(webpage_url, download=False)
@@ -884,8 +911,6 @@ async def refresh_stream_url(song: dict, force: bool = False) -> str | None:
                 if not song.get("duration"):
                     song["duration"] = safe_int(info.get("duration"))
 
-                song["http_headers"] = info.get("http_headers") or {}
-                song["is_live"] = bool(info.get("is_live") or info.get("live_status") == "is_live")
                 return url
         except Exception as e:
             print(f"❌ Stream refresh error: {type(e).__name__}: {e}")
@@ -898,7 +923,7 @@ async def refresh_stream_url(song: dict, force: bool = False) -> str | None:
         song["stream_fetched_at"] = time.time()
         return fresh_url
 
-    return None
+    return song.get("stream_url")
 
 
 async def resolve_stream_url(song: dict) -> str | None:
@@ -1683,16 +1708,7 @@ async def play_ready_song_from_guild(
 
     ffmpeg_opts = ffmpeg_opts_base.copy()
     before_options = ffmpeg_opts["before_options"]
-    headers = song.get("http_headers") or {}
-    # Forward only ordinary media request headers, never authentication data.
-    allowed_headers = {"user-agent", "referer", "origin", "accept", "accept-language"}
-    header_lines = "".join(
-        f"{key}: {value}\r\n" for key, value in headers.items()
-        if key.lower() in allowed_headers and "\r" not in str(value) and "\n" not in str(value)
-    )
-    if header_lines:
-        before_options += " -headers " + shlex.quote(header_lines)
-    if start_at and start_at > 0 and not song.get("is_live"):
+    if start_at and start_at > 0:
         before_options += f" -ss {int(start_at)}"
     ffmpeg_opts["before_options"] = before_options
 
@@ -2738,7 +2754,7 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     print("=" * 56)
-    print("🎧  PREMIUM MUSIC BOT  v3.1 | YOUTUBE ONLY")
+    print("🎧  PREMIUM MUSIC BOT  v3.0")
     print("=" * 56)
     print("💡 VPS: sudo apt install ffmpeg python3-pip")
     print("💡 pip install -U -r requirements.txt")
